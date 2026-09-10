@@ -1,347 +1,357 @@
 import os
 import yara
-from flask import request,Flask,Response
+import subprocess
+import shlex
+from flask import Flask, request, Response
 from scanner import Scanner
 from suspiciousWPDetector import SuspiciousWPDetector
 from systemWatcher import systemWatcher
 import threading
-# run to create the engine.exe: pyinstaller -F engine.py --hidden-import pywin32 --hidden-import notify-py --uac-admin
+import ipaddress
+import time
+import shutil
+import json
+
 app = Flask(__name__)
 
 # Global Variables
-SYSTEM_DRIVE  =  os.path.expandvars("%systemdrive%")
+SYSTEM_DRIVE = os.path.expandvars("%systemdrive%")
 
-
-# Load in SHA256 signatures
-PATH = "./rules/sha256_db.txt"
-signaturesData = {}
-with open(PATH,'r') as f:
-    temp = f.read().split("\n")
-    f.close()
-for i in range(len(temp)):
-    signaturesData[temp[i].split(":")[0]] = temp[i].split(":")[1]
+# Load SHA256 signatures
+SIGNATURES_PATH = os.path.join(".", "rules", "sha256_db.txt")
+signatures_data = {}
+with open(SIGNATURES_PATH, "r", encoding="utf-8") as f:
+    for line in f:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            key, value = line.split(":", 1)
+            signatures_data[key] = value
+        except ValueError:
+            continue
 
 print("Signatures loaded!")
 
-# compile yara rulesets
-def compileYaraSigs():
-    import sys
-    if getattr(sys, 'frozen',False):
-            # Current Path - For Frozen executable[prod]
-            BASE_PATH  = "./"
+
+def compile_yara_sigs():
+    """Compile YARA signatures safely."""
+    if getattr(sys, "frozen", False):
+        base_path = "./"
     else:
-        BASE_PATH = app.root_path
-        
-    print(BASE_PATH)
-    yaraRules = ""
-    dummy = ""
-    rule_count = 0
-    # for yara_rule_directory in self.yara_rule_directories:
-    yara_rule_directory = os.path.join(
-        BASE_PATH, "signature-base/yara".replace("/", os.sep))
-    if not os.path.exists(yara_rule_directory):
+        base_path = app.root_path
+
+    yara_rule_dir = os.path.join(base_path, "signature-base", "yara")
+    compiled_rules_path = os.path.join(base_path, "compiledRules")
+
+    if not os.path.isdir(yara_rule_dir):
         return "Cannot find signature base"
-    if not os.path.exists(BASE_PATH+'/compiledRules'):
-        for root, directories, files in os.walk(yara_rule_directory, followlinks=False):
-            for file in files:
-                try:
-                    # Full Path
-                    yaraRuleFile = os.path.join(root, file)
 
-                    # Skip hidden, backup or system related files
-                    if file.startswith(".") or file.startswith("~") or file.startswith("_"):
-                        continue
+    if os.path.isdir(compiled_rules_path):
+        # Already compiled
+        return "YARA rules already compiled"
 
-                    # Extension
-                    extension = os.path.splitext(file)[1].lower()
+    yara_rules = ""
+    rule_count = 0
 
-                    # Skip all files that don't have *.yar or *.yara extensions
-                    if extension != ".yar" and extension != ".yara":
-                        continue
+    for root, _, files in os.walk(yara_rule_dir, followlinks=False):
+        for file in files:
+            if file.startswith((".", "~", "_")):
+                continue
+            ext = os.path.splitext(file)[1].lower()
+            if ext not in {".yar", ".yara"}:
+                continue
 
-                    with open(yaraRuleFile, 'r') as yfile:
-                        yara_rule_data = yfile.read()
+            yara_rule_file = os.path.join(root, file)
+            try:
+                with open(yara_rule_file, "r", encoding="utf-8") as yfile:
+                    yara_rules += yfile.read()
+                rule_count += 1
+            except Exception:
+                print(f"Error reading signature file {yara_rule_file}")
 
-                    # Add the rule
-                    rule_count = rule_count+1
-                    yaraRules += yara_rule_data
+    try:
+        compiled_rules = yara.compile(
+            source=yara_rules,
+            externals={
+                "filename": "",
+                "filepath": "",
+                "extension": "",
+                "filetype": "",
+                "md5": "",
+                "owner": "",
+            },
+        )
+        compiled_rules.save(compiled_rules_path)
+        print(f"Initialized {rule_count} YARA rules")
+        return f"Initialized {rule_count} YARA rules"
+    except Exception as e:
+        return f"Error during YARA rule compilation: {e}"
 
-                except Exception as e:
-                    print("Error reading signature file %s" % (yaraRuleFile))
-        try:
-            compiledRules = yara.compile(source=yaraRules, externals={
-                'filename': dummy,
-                'filepath': dummy,
-                'extension': dummy,
-                'filetype': dummy,
-                'md5': dummy,
-                'owner': dummy,
-            })
-            compiledRules.save(BASE_PATH+"/compiledRules")
-            print("Initialized %d Yara rules" % rule_count)
-            return "Initialized" + rule_count +" Yara rules"
-        except Exception as e:
-            return "Error during YARA rule compilation ERROR: - please fix the issue in the rule set"
+
 with app.app_context():
-    compileYaraSigs()
+    compile_yara_sigs()
 
-ByteAvengerScanner = Scanner(signatures=signaturesData, rootPath=app.root_path)
-
-
-def startSystemWatcher(thread_resume):
-    thread_resume.set()
-    systemWatcher(ByteAvengerScanner,SYSTEM_DRIVE,thread_resume)
+ByteAvengerScanner = Scanner(signatures=signatures_data, rootPath=app.root_path)
 
 thread_resume = threading.Event()
-realTime_thread = threading.Thread(
-    target=startSystemWatcher,args=(thread_resume,))
-realTime_thread.start()
 
-@app.route("/setUserSetting",methods=['POST'])
-def setUserSetting():
-    data = request.json
-    SETTING = data['setting']
-    VALUE = data['value']
-    print(VALUE)
-    if SETTING=="Real Time Protection":
-        if VALUE==True:
-            # Start (Real time protection)[RTP] thread to restore file
+
+def start_system_watcher(event):
+    event.set()
+    systemWatcher(ByteAvengerScanner, SYSTEM_DRIVE, event)
+
+
+real_time_thread = threading.Thread(target=start_system_watcher, args=(thread_resume,))
+real_time_thread.start()
+
+
+@app.route("/setUserSetting", methods=["POST"])
+def set_user_setting():
+    data = request.get_json(silent=True) or {}
+    setting = data.get("setting")
+    value = data.get("value")
+    if setting == "Real Time Protection":
+        if value:
             thread_resume.set()
         else:
             thread_resume.clear()
-            print("RTP Set!")
+            print("RTP disabled")
     return "Config Applied!"
 
 
+@app.route("/getActiveProcesses", methods=["GET"])
+def active_process():
+    cmd = [
+        "powershell",
+        "-Command",
+        "gps | where {$_.MainWindowTitle } | select ProcessName,Description,Id,Path",
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    lines = result.stdout.splitlines()
+    return [line for line in lines if line and not line[0].isspace()]
 
-@app.route("/getActiveProcesses",methods=['GET'])
-def activeProcess():
-    import subprocess
-    cmd = r'powershell "gps | where {$_.MainWindowTitle } | select ProcessName,Description,Id,Path'
-    proc = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE)
-    ans = []
-    for line in proc.stdout:
-        if not line.decode()[0].isspace():
-            # print(line.decode().rstrip())
-            ans.append(line.decode().rstrip())
-    return ans
 
-@app.route("/getStartUpItems",methods=['GET'])
-def startupItems():
-    import subprocess
-    # cmd = 'wmic startup list brief'
-    # cmd = "reg query HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
-    cmd = r"reg query HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
-    proc = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE)
-    data = []
-    for line in proc.stdout:
-        data.append(line.decode().lstrip().rstrip())
-    data = list(filter(None, data))
-    # print(data)
-    data.remove("HKEY_CURRENT_USER\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run")
+@app.route("/getStartUpItems", methods=["GET"])
+def startup_items():
+    cmd = [
+        "reg",
+        "query",
+        r"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    data = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if data and data[0].startswith("HKEY_CURRENT_USER"):
+        data.pop(0)
 
-    # Preprocess
-    processName = []
-    temp = []
-    # print("Length of data "+str(len(data)))
+    process_info = []
+    detector = SuspiciousWPDetector()
     for line in data:
-        processes = line.split()
-        # print(processes)
-        pName = ''
-        enable = ''
-        score = 0
-        detect = SuspiciousWPDetector()
-        for name in processes:
-            if not "REG_BINARY" in name and name[0]!='0':
-                pName+=name+' '
-            if name[0]=='0' and len(name)==24:
-                if name[1]=='2':
-                    enable = True
-                elif name[1]=='3':
-                    enable = False
-                verdict = detect.classify(pName.rstrip())
-        processName.append([pName.rstrip(),enable,verdict])
-    # print(processName)
-    return processName
+        parts = line.split()
+        p_name_parts = []
+        enable = None
+        for part in parts:
+            if part.upper() == "REG_BINARY":
+                continue
+            if len(part) == 24 and part[0] == "0":
+                enable = part[1] == "2"
+                continue
+            p_name_parts.append(part)
+        p_name = " ".join(p_name_parts).strip()
+        verdict = detector.classify(p_name) if p_name else None
+        process_info.append([p_name, enable, verdict])
+    return process_info
 
-@app.route("/toggleItemsForStartup", methods=['POST'])
-def toggleStartupItems():
-    import winreg
-    location = winreg.HKEY_CURRENT_USER
-    myKey = winreg.OpenKeyEx(
-        location, r"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run", 0, winreg.KEY_SET_VALUE)
-    # PATH = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run\\ScreenRec"
-    data = request.json
-    PATH = data["val"].rstrip()
-    TYPE = winreg.REG_BINARY
-    if(data["toggleTo"]):
-        # Startup enabled
-        ENABLE_VALUE = b'\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00'
-    else:
-        # Startup disabled
-        ENABLE_VALUE = b'\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00'
-    winreg.SetValueEx(myKey, PATH, 0, TYPE, ENABLE_VALUE)
+
+@app.route("/toggleItemsForStartup", methods=["POST"])
+def toggle_startup_items():
+    data = request.get_json(silent=True) or {}
+    path = data.get("val", "").rstrip()
+    toggle_to = data.get("toggleTo", False)
+
+    enable_value = (
+        b"\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        if toggle_to
+        else b"\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    )
+
+    with winreg.OpenKeyEx(
+        winreg.HKEY_CURRENT_USER,
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+        0,
+        winreg.KEY_SET_VALUE,
+    ) as key:
+        winreg.SetValueEx(key, path, 0, winreg.REG_BINARY, enable_value)
+
     return "done"
 
-@app.route("/initiateScans", methods=['GET','POST'])
+
+@app.route("/initiateScans", methods=["GET", "POST"])
 def scans():
-    data = request.json
-    SCAN_TYPE = data['scanType']
-    print(SCAN_TYPE)
-    # Intialize scanner object
-    # https://peps.python.org/pep-0635/
-    SCAN_LOCATIONS = []
-    if SCAN_TYPE=="Quick":
-        # TODO: Add paths based on the platform, i.e. windows,linux,macos
-        AppdataPath = R"C:\Users\$USERNAME\AppData"
-        tempPath = R"${TEMP}"
-        desktopPath = R"%UserProfile%\Desktop"
-        temp = os.path.expandvars(tempPath)
-        Appdata = os.path.expandvars(AppdataPath)
-        desktop = os.path.expandvars(desktopPath)
-        downloadPath = R"%UserProfile%\Downloads"
-        downloads = os.path.expandvars(downloadPath)
-        SCAN_LOCATIONS = [Appdata,temp]
-        print("SanLoations", SCAN_LOCATIONS)
-        
-    elif SCAN_TYPE=="Full":
-        # Full Scan
-        pass
-    elif SCAN_TYPE=="Custom":
-        # Custom
-        SCAN_LOCATIONS = data['customScanFiles']
-        print("SanLoations", SCAN_LOCATIONS)
+    data = request.get_json(silent=True) or {}
+    scan_type = data.get("scanType")
+    scan_locations = []
+
+    if scan_type == "Quick":
+        appdata_path = os.path.expandvars(r"C:\Users\$USERNAME\AppData")
+        temp_path = os.path.expandvars(r"${TEMP}")
+        scan_locations = [appdata_path, temp_path]
+    elif scan_type == "Full":
+        # Full scan placeholder
+        scan_locations = [os.path.abspath(os.sep)]
+    elif scan_type == "Custom":
+        scan_locations = data.get("customScanFiles", [])
     else:
-        print("Invalid Scan Type")
+        return "Invalid Scan Type", 400
 
-    # print(SCAN_LOCATIONS)
-    scanReport = ByteAvengerScanner.scanFolders(location=SCAN_LOCATIONS)
-    return scanReport
+    report = ByteAvengerScanner.scanFolders(location=scan_locations)
+    return report
 
-@app.route("/quarFile",methods=['POST'])
-def quarFile():
-    data = request.json
-    originalPath = data["originalPath"]
-    detectionSpace = data['detectionSpace']
-    ByteAvengerScanner.quar.quarantine(originalPath, detectionSpace)
+
+@app.route("/quarFile", methods=["POST"])
+def quar_file():
+    data = request.get_json(silent=True) or {}
+    original_path = data.get("originalPath")
+    detection_space = data.get("detectionSpace")
+    ByteAvengerScanner.quar.quarantine(original_path, detection_space)
     return "Done!"
 
-@app.route("/restoreFile",methods=['POST'])
-def restoreFile():
-    data = request.json
-    originalPath = data["originalPath"]
-    # Pause (Real time protection)[RTP] thread to restore file
+
+@app.route("/restoreFile", methods=["POST"])
+def restore_file():
+    data = request.get_json(silent=True) or {}
+    original_path = data.get("originalPath")
     thread_resume.clear()
-    ByteAvengerScanner.quar.restore(originalPath)
-    # Start RTP thread after restore complete
+    ByteAvengerScanner.quar.restore(original_path)
     thread_resume.set()
-    return "Done"
+    return "Done!"
 
-@app.route("/removeFile", methods=['POST'])
-def removeFile():
-    data = request.json
-    originalPath = data["originalPath"]
-    # No need to pause RTP thread as quarantine path is always excluded
-    ByteAvengerScanner.quar.remove(originalPath)
-    return "Done"
 
-def addFirewallRules(url):
-    import requests
-    import subprocess
-    import ipaddress
+@app.route("/removeFile", methods=["POST"])
+def remove_file():
+    data = request.get_json(silent=True) or {}
+    original_path = data.get("originalPath")
+    ByteAvengerScanner.quar.remove(original_path)
+    return "Done!"
+
+
+def add_firewall_rules(url):
     try:
-        response = requests.get(url).text
-        ips = response.split("\n")
-        rule = "netsh advfirewall firewall delete rule name='ByteAvenger_AV_IP_RULE'"
-        subprocess.run(['Powershell', '-Command', rule])
+        response = requests.get(url, timeout=10)
+        response.raise_for_status()
+        ips = response.text.splitlines()
+        delete_rule = [
+            "Powershell",
+            "-Command",
+            "netsh advfirewall firewall delete rule name='ByteAvenger_AV_IP_RULE'",
+        ]
+        subprocess.run(delete_rule, capture_output=True, text=True, check=False)
 
         for ip in ips:
-            if ip and ip[0] != '!' and "#" not in ip:
-                try:
-                    ip_object = ipaddress.ip_address(ip)
-                    rule = "netsh advfirewall firewall add rule name='ByteAvenger_AV_IP_RULE' Dir=Out Action=Block RemoteIP="+ip.rstrip()
-                    # print(rule)
-                    process = subprocess.run(
-                        ['Powershell', '-Command', rule], stdout=subprocess.PIPE, encoding='utf-8')
-                    realtime_output = process.stdout
-                    if realtime_output == '' and process.poll() is not None:
-                        break
-                    if realtime_output:
-                        yield f'data: {ip+" "+realtime_output.strip()} \n\n'
-                except Exception as e:
-                    yield f'data: {e} \n\n'
-    except requests.exceptions.RequestException as e:
-        yield f'data: Network Down! \n\n'
-
-def SSEstream(funcToStream, url=None):
-    if(url):
-        return Response(funcToStream(url), mimetype='text/event-stream')
-    else:
-        return Response(funcToStream(), mimetype='text/event-stream')
-
-def cleanJunk():
-    # Remove temp files older than 24hrs
-    import time
-    import shutil
-    localTempPath = R"${TEMP}"
-    windowsTempPath = SYSTEM_DRIVE + r"\Windows\Temp"
-    prefetchPath = SYSTEM_DRIVE + r"\Windows\Prefetch"
-    now = time.time()
-    size = 0
-    root = [prefetchPath, os.path.expandvars(localTempPath), windowsTempPath]
-    temp_list = []
-    for target in root:
-        try:
-            for content in os.listdir(target):
-                age = now-os.stat(os.path.join(target, content)).st_mtime
-                if age/3600 >= 24:
-                    size = os.stat(os.path.join(target, content)).st_size
-                    temp_list.append(os.path.join(target, content))
-                    yield f'data: {"Successfully Removed Files from: "+ os.path.join(target,content) + " Size: "+str(size)} \n\n'
-        except PermissionError:
-            print(target)
-
-    for file in temp_list:
-        try:
-            os.remove(file)
-        except:
+            ip = ip.strip()
+            if not ip or ip.startswith("!") or "#" in ip:
+                continue
             try:
-                shutil.rmtree(file, ignore_errors=True)
-            except:
-                print("Already in use "+file)
+                ipaddress.ip_address(ip)
+                add_rule_cmd = [
+                    "Powershell",
+                    "-Command",
+                    f"netsh advfirewall firewall add rule name='ByteAvenger_AV_IP_RULE' Dir=Out Action=Block RemoteIP={ip}",
+                ]
+                proc = subprocess.run(
+                    add_rule_cmd, capture_output=True, text=True, check=False
+                )
+                output = proc.stdout.strip()
+                if output:
+                    yield f"data: {ip} {output} \n\n"
+            except Exception as e:
+                yield f"data: {e} \n\n"
+    except requests.RequestException:
+        yield "data: Network Down! \n\n"
 
-@app.route("/cleanJunk", methods=['POST'])
-def streamTemCleaningtoFrontend():
-    return SSEstream(cleanJunk)
 
-@app.route('/addFirewallRules',methods=['GET','POST'])
-def streamFirewallRulestoFrontend():
-    data = request.json
-    return SSEstream(addFirewallRules,data['link'])
-            
-@app.route('/executeCommand',methods=['POST'])
-def executeCommand():
-    import subprocess
-    data = request.json
-    program = data['commandData']["program"]
-    command = data['commandData']["command"]
-    subprocess.run([program,'-Command',command])
-    return "Done"
-    
-@app.route("/launchProgram", methods=['POST'])
-def launchProgram():
-    data = request.json
-    PROGRAM_PATH = data['programPath']
-    import subprocess
-    if(os.path.exists(PROGRAM_PATH)):
+def sse_stream(generator_func, *args, **kwargs):
+    return Response(generator_func(*args, **kwargs), mimetype="text/event-stream")
+
+
+def clean_junk():
+    local_temp = os.path.expandvars(r"${TEMP}")
+    windows_temp = os.path.join(SYSTEM_DRIVE, r"Windows", "Temp")
+    prefetch = os.path.join(SYSTEM_DRIVE, r"Windows", "Prefetch")
+    now = time.time()
+    targets = [prefetch, local_temp, windows_temp]
+    removed = []
+
+    for target in targets:
         try:
-            subprocess.Popen(PROGRAM_PATH)
-            return "Done!"
-        except Exception as e:
-            # print(e)
-            return str(e)
-    else:
-        return "Cannot open: " + PROGRAM_PATH
-    
-if __name__ == '__main__':
-   app.run(debug=True)
+            for entry in os.listdir(target):
+                full_path = os.path.join(target, entry)
+                try:
+                    mtime = os.stat(full_path).st_mtime
+                    if (now - mtime) / 3600 >= 24:
+                        size = os.stat(full_path).st_size
+                        removed.append((full_path, size))
+                        yield f"data: Successfully Removed Files from: {full_path} Size: {size} \n\n"
+                except PermissionError:
+                    continue
+        except PermissionError:
+            continue
+
+    for path, _ in removed:
+        try:
+            if os.path.isdir(path):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                os.remove(path)
+        except Exception:
+            continue
+
+
+@app.route("/cleanJunk", methods=["POST"])
+def stream_clean_junk():
+    return sse_stream(clean_junk)
+
+
+@app.route("/addFirewallRules", methods=["GET", "POST"])
+def stream_firewall_rules():
+    data = request.get_json(silent=True) or {}
+    link = data.get("link")
+    if not link:
+        return "Missing link", 400
+    return sse_stream(add_firewall_rules, link)
+
+
+@app.route("/executeCommand", methods=["POST"])
+def execute_command():
+    data = request.get_json(silent=True) or {}
+    cmd_data = data.get("commandData", {})
+    program = cmd_data.get("program")
+    command = cmd_data.get("command")
+
+    if not program or not command:
+        return "Invalid command data", 400
+
+    if not shutil.which(program):
+        return f"Program not found: {program}", 404
+
+    # Execute without invoking a shell
+    subprocess.run([program, "-Command", command], check=False)
+    return "Done"
+
+
+@app.route("/launchProgram", methods=["POST"])
+def launch_program():
+    data = request.get_json(silent=True) or {}
+    program_path = data.get("programPath")
+    if not program_path or not os.path.isfile(program_path):
+        return f"Cannot open: {program_path}", 404
+    try:
+        subprocess.Popen([program_path])
+        return "Done!"
+    except Exception as e:
+        return str(e), 500
+
+
+if __name__ == "__main__":
+    # Debug mode disabled for production
+    app.run(host="0.0.0.0", port=5000, debug=False)
