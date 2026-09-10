@@ -24,12 +24,12 @@ function Options() {
       configType = state.prevPath.split(":");
       configType = configType[1];
       if(configType=="Protection"){
-          SLICE_START = 6
-          SLICE_LIMIT = SLICE_START + 5
+          SLICE_START = 6;
+          SLICE_LIMIT = SLICE_START + 5;
       }
       else if(configType=="Performance"){
-        SLICE_START = 11
-        SLICE_LIMIT = SLICE_START+2
+        SLICE_START = 11;
+        SLICE_LIMIT = SLICE_START + 2;
       }
     }
   }
@@ -51,7 +51,7 @@ function Options() {
       "Auto disable suspicious startup items": false,
       "Clean temp files older than 24 hours only": true
     },
-    userPath: "./backend" + "/config/"
+    userPath: "./backend/config/"
   });
   var storeUserPreference = (id,checked) => {
     console.log(id);
