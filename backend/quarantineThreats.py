@@ -1,89 +1,166 @@
 import os
 import shutil
+import subprocess
+import logging
+from pathlib import Path
 from parseJson import ParseJson
-class Quarantine:        
 
-    def __init__(self,data=None):
-        # print(data)
+# Configure basic logging
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+
+class Quarantine:
+    def __init__(self, data: dict | None = None):
+        """
+        Initialize the Quarantine object.
+        If configuration data is provided, load it using ParseJson.
+        Ensure the quarantine directory exists.
+        """
+        self.store = None
         if data:
-            self.store = ParseJson(data["configFilePath"], data["configFileName"], data["defaults"])
-        # Check if quarantine directory exists
-        # QuarantinePath = "C:\ProgramData\ByteAvenger_Quars"
-        self.QuarantinePath = R"%UserProfile%\Documents\ByteAvenger_Quars"
-        self.QuarantineDir = os.path.expandvars(self.QuarantinePath)
+            self.store = ParseJson(
+                data["configFilePath"], data["configFileName"], data["defaults"]
+            )
 
-        if not os.path.exists(self.QuarantineDir):
+        # Quarantine directory (user specific)
+        self.quarantine_path_template = r"%UserProfile%\Documents\ByteAvenger_Quars"
+        self.quarantine_dir = Path(os.path.expandvars(self.quarantine_path_template))
+
+        try:
+            self.quarantine_dir.mkdir(parents=True, exist_ok=True)
+        except Exception as exc:
+            logging.error("Failed to create quarantine folder: %s", exc)
+            # TODO: Create a universal fallback quarantine path (e.g., current working directory)
+
+    def _kill_process(self, file_name: str) -> None:
+        """
+        Attempt to terminate a running process by its image name.
+        Uses subprocess.run with a list of arguments to avoid shell injection.
+        """
+        try:
+            # taskkill expects the image name without any path separators
+            result = subprocess.run(
+                ["taskkill", "/f", "/im", file_name],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if result.returncode != 0:
+                logging.warning(
+                    "Unable to kill process %s: %s", file_name, result.stderr.strip()
+                )
+        except Exception as exc:
+            logging.error("Exception while attempting to kill process %s: %s", file_name, exc)
+
+    def kill_process(self, file_name: str) -> None:
+        """
+        Public wrapper for _kill_process to maintain backward compatibility.
+        """
+        self._kill_process(file_name)
+
+    def quarantine(self, file_path: str, detection_space: str) -> None:
+        """
+        Quarantine a file by moving it to the quarantine directory.
+        The process associated with the file (if any) is terminated first.
+        """
+        file_path_obj = Path(file_path)
+        file_name = file_path_obj.name
+
+        logging.info("Quarantining file: %s", file_name)
+
+        # Attempt to kill the associated process (best‑effort)
+        self._kill_process(file_name)
+
+        # Record detection metadata before moving the file
+        if self.store:
+            self.store.setVal(str(file_path_obj), detection_space)
+
+        destination = self.quarantine_dir / file_name
+        try:
+            shutil.move(str(file_path_obj), str(destination))
+            logging.info("File moved to quarantine: %s", destination)
+        except Exception as exc:
+            logging.error("Failed to move file %s to quarantine: %s", file_path_obj, exc)
+
+    def quarantine_files_in_archive(
+        self, original_zip_path: str, preserve_archive_content: bool
+    ) -> None:
+        """
+        Handle quarantine of files inside a zip archive.
+        If preserve_archive_content is True, only the malicious file is removed
+        and the archive is rebuilt; otherwise, the entire archive is quarantined.
+        """
+        original_zip_path_obj = Path(original_zip_path)
+        logging.info("Processing archive: %s", original_zip_path_obj)
+
+        file_name = original_zip_path_obj.name
+        temp_zip_dir = Path("./scanExtracts")
+        temp_zip_dir.mkdir(parents=True, exist_ok=True)
+
+        if preserve_archive_content:
+            # Re‑create the archive without the malicious file.
+            # NOTE: The extraction step is assumed to have been performed elsewhere.
+            archive_base, archive_ext = os.path.splitext(file_name)
+            archive_ext = archive_ext.lstrip(".")
+            shutil.make_archive(
+                base_name=archive_base,
+                format=archive_ext,
+                root_dir=temp_zip_dir,
+            )
+            # Move the newly created archive back to the original location safely.
+            rebuilt_archive = Path.cwd() / file_name
             try:
-                os.mkdir(self.QuarantineDir)
-            except FileNotFoundError:
-                print("Cannot create quarantine folder")
-                # TODO: Create a universal backup/"fallback" quarantine path - (probably in current root?)
-
-    def killProcess(self,fileName):
-        # Try to kill the process if it's active in system's memory
-        try:
-            os.system("taskkill /f /im "+fileName)
-        except Exception:
-            print("Cant kill, threat not active / Not an executable type")
-    
-    def quarantine(self, file,detectionSpace):
-        fileName = file.split("\\")[-1]
-        print("Name of file:"+fileName)
-        print("Path of file:"+file)
-        try:
-            # Kill the process
-
-            # TODO: Kill only if filetype's category is executable
-            self.killProcess(fileName)
-
-        finally:
-            # Qurantine the threat
-
-            # TODO: Add encryption-decryption mechanic to the quarantine process
-            fileToMove = os.path.join(self.QuarantineDir, fileName)
-            self.store.setVal(str(file),detectionSpace)
-            shutil.move(str(file),str(fileToMove))   
-            print("DONE IN QUARS!!!")   
-
-    def quarantineFilesInArchive(self, originalZipPath, preserveArchiveContent):
-        # originalZipPath = self.store.getVal('ZipPath')
-        print("Original Zip Path: "+str(originalZipPath))
-        fileName = originalZipPath.split("\\")[-1]
-        tempZipPath = "./scanExtracts"
-        if not os.path.exists(tempZipPath):
-            os.mkdir(tempZipPath)
-        if preserveArchiveContent:
-            # STABLE BUT SLOW - COPIES/REPLACES FILES
-            '''In order to preserve files in archive, only malicious file(s) from the archive is removed'''
-            # Other contents deemed safe are re-zipped at a temp location where the file was unzipped
-            # Finally, we replace the file at that location
-            shutil.make_archive(fileName.split(".")[0], fileName.split(".")[
-                                1], root_dir=tempZipPath)
-            # Replace the repaired archive in the original path
-            # filename without the extension of file is needed
-            # fileextension assumed to be format
-            shutil.move("./"+fileName, str(originalZipPath))
-            shutil.rmtree(tempZipPath)
-            print("Preserved!")
+                shutil.move(str(rebuilt_archive), str(original_zip_path_obj))
+                logging.info("Rebuilt archive moved to original location.")
+            except Exception as exc:
+                logging.error("Failed to replace original archive: %s", exc)
+            finally:
+                # Clean up temporary extraction directory.
+                shutil.rmtree(temp_zip_dir, ignore_errors=True)
         else:
-            '''Do not preserve and quarantine the entire zip file'''
-            self.quarantine(originalZipPath, "HARMFUL ZIP FILE")
-            print("Not Preserved!")
+            # Quarantine the entire archive as a malicious entity.
+            self.quarantine(str(original_zip_path_obj), "HARMFUL ZIP FILE")
+            logging.info("Entire archive quarantined (preserve flag disabled).")
 
-    def restore(self,originalPath):
-        fileName = originalPath.split("\\")[-1]
-        quarPath = os.path.join(self.QuarantineDir,fileName)
-        self.store.removeVal(originalPath)
-        if os.path.exists(quarPath):
-            shutil.move(quarPath,originalPath)
+    def restore(self, original_path: str) -> None:
+        """
+        Restore a previously quarantined file to its original location.
+        """
+        original_path_obj = Path(original_path)
+        file_name = original_path_obj.name
+        quarantined_path = self.quarantine_dir / file_name
+
+        if self.store:
+            self.store.removeVal(original_path)
+
+        if quarantined_path.is_file():
+            try:
+                shutil.move(str(quarantined_path), str(original_path_obj))
+                logging.info("File restored from quarantine: %s", original_path_obj)
+            except Exception as exc:
+                logging.error("Failed to restore file %s: %s", original_path_obj, exc)
         else:
-            print("File Not Found, removing quarantine record!")
-    
-    def remove(self,originalPath):
-        fileName = originalPath.split("\\")[-1]
-        quarPath = os.path.join(self.QuarantineDir, fileName)
-        self.store.removeVal(originalPath)
-        if os.path.exists(quarPath):
-            os.remove(quarPath)
+            logging.warning(
+                "Quarantined file not found for %s; record removed.", original_path_obj
+            )
+
+    def remove(self, original_path: str) -> None:
+        """
+        Permanently delete a quarantined file and remove its record.
+        """
+        original_path_obj = Path(original_path)
+        file_name = original_path_obj.name
+        quarantined_path = self.quarantine_dir / file_name
+
+        if self.store:
+            self.store.removeVal(original_path)
+
+        if quarantined_path.is_file():
+            try:
+                quarantined_path.unlink()
+                logging.info("Quarantined file permanently removed: %s", quarantized_path)
+            except Exception as exc:
+                logging.error("Failed to delete quarantined file %s: %s", quarantined_path, exc)
         else:
-            print("File Not Found, removing quarantine record!")
+            logging.warning(
+                "Quarantined file not found for removal: %s; record removed.", original_path_obj
+            )

@@ -1,16 +1,19 @@
 import os
+import sys
 import yara
 import subprocess
 import shlex
+import ipaddress
+import json
+import time
+import shutil
+import threading
+import requests
+import winreg
 from flask import Flask, request, Response
 from scanner import Scanner
 from suspiciousWPDetector import SuspiciousWPDetector
 from systemWatcher import systemWatcher
-import threading
-import ipaddress
-import time
-import shutil
-import json
 
 app = Flask(__name__)
 
@@ -353,5 +356,12 @@ def launch_program():
 
 
 if __name__ == "__main__":
-    # Debug mode disabled for production
-    app.run(host="0.0.0.0", port=5000, debug=False)
+    # Use a safe default host; allow override via environment variable with validation
+    host = os.getenv("FLASK_RUN_HOST", "127.0.0.1")
+    try:
+        ip = ipaddress.ip_address(host)
+        if not ip.is_loopback:
+            raise ValueError
+    except Exception:
+        host = "127.0.0.1"
+    app.run(host=host, port=5000, debug=False)
